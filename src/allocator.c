@@ -129,9 +129,27 @@ static _Atomic uint64_t g_active_direct_mmaps = 0;
 static alignas(64) _Atomic uint64_t g_os_mapped_bytes = 0;
 static _Atomic uint64_t g_peak_os_mapped_bytes = 0;
 
-/* Per-thread state: 0=uninit, 1=active, 2=initializing, 3=destroyed */
-static _Thread_local ThreadCache *tls_tcache = NULL;
-static _Thread_local uint8_t      tls_state = 0;
+/* Single per-thread sentinel pointer (cuts TLS lookups in half; initial-exec on Linux):
+ *   (ThreadCache *)0 = uninitialized
+ *   (ThreadCache *)1 = initializing (re-entrancy guard)
+ *   (ThreadCache *)2 = destroyed (thread exiting)
+ *   > 2              = active ThreadCache *
+ */
+#define TLS_TCACHE_UNINIT    ((ThreadCache *)0)
+#define TLS_TCACHE_INIT      ((ThreadCache *)1)
+#define TLS_TCACHE_DESTROYED ((ThreadCache *)2)
+
+#if defined(__linux__) && !defined(_WIN32)
+  #define TLS_ATTR __thread __attribute__((tls_model("initial-exec")))
+#else
+  #define TLS_ATTR _Thread_local
+#endif
+
+static TLS_ATTR ThreadCache *tls_tcache = NULL;
+
+static inline bool tls_tcache_active(ThreadCache *tc) {
+    return (uintptr_t)tc > 2ULL;
+}
 
 static void update_peak_mapped(int64_t delta) {
     uint64_t cur;
@@ -323,8 +341,38 @@ static BlockHeader *arena_take_block_locked(Arena *arena, BlockHeader *hdr, size
     return hdr;
 }
 
+static void arena_free_locked(Arena *arena, BlockHeader *hdr);
+
+static inline void arena_remote_free_push(Arena *arena, TCacheNode *node) {
+    TCacheNode *old_head = atomic_load_explicit(&arena->remote_free_head, memory_order_relaxed);
+    do {
+        node->next = old_head;
+    } while (!atomic_compare_exchange_weak_explicit(
+                &arena->remote_free_head, &old_head, node,
+                memory_order_release, memory_order_relaxed));
+}
+
+static void arena_drain_remote_frees_locked(Arena *arena, bool force) {
+    if (!force && atomic_load_explicit(&arena->remote_free_head, memory_order_relaxed) == NULL) {
+        return;
+    }
+    TCacheNode *list = atomic_exchange_explicit(&arena->remote_free_head, NULL, memory_order_acq_rel);
+    while (list != NULL) {
+        TCacheNode *next = list->next;
+        arena_free_locked(arena, payload_to_hdr((void *)list));
+        arena->remote_free_drains++;
+        list = next;
+    }
+}
+
 static void *arena_alloc_locked(Arena *arena, size_t needed_size) {
+    arena_drain_remote_frees_locked(arena, false);
     BlockHeader *hdr = arena_find_best_fit(arena, needed_size);
+    if (!hdr) {
+        /* Force-drain any concurrent foreign frees before requesting a new OS chunk */
+        arena_drain_remote_frees_locked(arena, true);
+        hdr = arena_find_best_fit(arena, needed_size);
+    }
     if (!hdr) {
         if (!arena_new_chunk(arena)) {
             return NULL;
@@ -408,9 +456,11 @@ static void tcache_flush_bin_to_central(ThreadCache *tc, unsigned bin, uint16_t 
         return;
     }
 
-    uint32_t locked_arena = UINT32_MAX;
+    /* All cached blocks in tc strictly belong to tc->home_arena_id */
+    Arena *arena = &g_arenas[tc->home_arena_id];
     uint16_t flushed = 0;
 
+    os_lock_acquire(&arena->lock);
     while (tb->head && flushed < flush_count) {
         TCacheNode *node = tb->head;
         tb->head = node->next;
@@ -418,23 +468,10 @@ static void tcache_flush_bin_to_central(ThreadCache *tc, unsigned bin, uint16_t 
         flushed++;
 
         BlockHeader *hdr = payload_to_hdr((void *)node);
-        size_t sz = hdr_size(hdr);
-        tc->cached_bytes -= sz;
-
-        uint32_t aid = hdr_arena(hdr);
-        if (aid != locked_arena) {
-            if (locked_arena != UINT32_MAX) {
-                os_lock_release(&g_arenas[locked_arena].lock);
-            }
-            locked_arena = aid;
-            os_lock_acquire(&g_arenas[locked_arena].lock);
-        }
-        arena_free_locked(&g_arenas[locked_arena], hdr);
+        tc->cached_bytes -= hdr_size(hdr);
+        arena_free_locked(arena, hdr);
     }
-
-    if (locked_arena != UINT32_MAX) {
-        os_lock_release(&g_arenas[locked_arena].lock);
-    }
+    os_lock_release(&arena->lock);
     tc->tcache_flushes++;
 }
 
@@ -453,8 +490,7 @@ static void tcache_thread_destructor(void *arg) {
     }
 
     /* Prevent re-creating a tcache if another TLS destructor calls malloc/free */
-    tls_state = 3;
-    tls_tcache = NULL;
+    tls_tcache = TLS_TCACHE_DESTROYED;
 
     tcache_flush_all_bins(tc);
 
@@ -512,15 +548,16 @@ static void init_tcache_bins(ThreadCache *tc) {
 }
 
 static ThreadCache *tcache_get_or_create(void) {
-    if (tls_state == 1) {
-        return tls_tcache;
+    ThreadCache *cur = tls_tcache;
+    if (tls_tcache_active(cur)) {
+        return cur;
     }
-    if (tls_state >= 2) {
+    if (cur != TLS_TCACHE_UNINIT) {
         /* Either re-entrant init or thread exiting */
         return NULL;
     }
 
-    tls_state = 2; /* Re-entrancy guard during pthread_key_create / pthread_setspecific */
+    tls_tcache = TLS_TCACHE_INIT; /* Re-entrancy guard during key_create / setspecific */
     ensure_runtime_init();
 
     os_lock_acquire(&g_tcache_pool_lock);
@@ -559,13 +596,12 @@ static ThreadCache *tcache_get_or_create(void) {
     os_lock_release(&g_tcache_pool_lock);
 
     if (!tc) {
-        tls_state = 0;
+        tls_tcache = TLS_TCACHE_UNINIT;
         return NULL;
     }
 
     os_tls_set_value(tc);
     tls_tcache = tc;
-    tls_state = 1;
     return tc;
 }
 
@@ -663,6 +699,30 @@ static void direct_mmap_free(BlockHeader *hdr) {
 /* ---------------- Public Allocator API ---------------- */
 
 void *my_malloc(size_t size) {
+    /* Ultra-fast inline path for tiny/small allocations (<= 248 B -> exact bins 0..14) */
+    ThreadCache *tc = tls_tcache;
+    if (__builtin_expect(size <= 248ULL && tls_tcache_active(tc), 1)) {
+        unsigned bin = (size <= 24ULL) ? 0U : (unsigned)((size - 9ULL) >> 4);
+        ThreadBin *tb = &tc->bins[bin];
+        tc->alloc_calls++;
+        TCacheNode *node = tb->head;
+        if (__builtin_expect(node != NULL, 1)) {
+            tb->head = node->next;
+            tb->count--;
+            /* Bins 0..13 have exact block size (32 + bin * 16); skip header read */
+            tc->cached_bytes -= (bin < 14U) ? (32ULL + ((size_t)bin << 4))
+                                            : hdr_size(payload_to_hdr((void *)node));
+            tc->tcache_hits++;
+            return (void *)node;
+        }
+        tc->tcache_misses++;
+        void *ptr = tcache_refill_and_alloc(tc, bin);
+        if (!ptr) {
+            errno = ENOMEM;
+        }
+        return ptr;
+    }
+
     if (size == 0) {
         size = 1;
     }
@@ -681,7 +741,9 @@ void *my_malloc(size_t size) {
         return direct_mmap_alloc(size, ALLOC_ALIGNMENT);
     }
 
-    ThreadCache *tc = tcache_get_or_create();
+    if (!tls_tcache_active(tc)) {
+        tc = tcache_get_or_create();
+    }
     if (needed <= TCACHE_MAX_BLOCK_SIZE && tc != NULL) {
         tc->alloc_calls++;
         unsigned bin = size_to_alloc_bin(needed);
@@ -690,8 +752,8 @@ void *my_malloc(size_t size) {
             TCacheNode *node = tb->head;
             tb->head = node->next;
             tb->count--;
-            BlockHeader *hdr = payload_to_hdr((void *)node);
-            tc->cached_bytes -= hdr_size(hdr);
+            tc->cached_bytes -= (bin < 14U) ? (32ULL + ((size_t)bin << 4))
+                                            : hdr_size(payload_to_hdr((void *)node));
             tc->tcache_hits++;
             return (void *)node;
         }
@@ -720,26 +782,31 @@ void *my_malloc(size_t size) {
 }
 
 void my_free(void *ptr) {
-    if (!ptr) {
+    if (__builtin_expect(ptr == NULL, 0)) {
         return;
     }
 
     BlockHeader *hdr = payload_to_hdr(ptr);
-    if (!hdr_valid_magic(hdr)) {
-        return;
-    }
-
-    if (hdr_is_direct_mmap(hdr)) {
+    uint64_t tag = hdr->size_and_flags;
+    if (__builtin_expect((tag & (MAGIC_MASK | FLAG_DIRECT_MMAP)) != MAGIC_TAG, 0)) {
+        if ((tag & MAGIC_MASK) != MAGIC_TAG) {
+            return;
+        }
         direct_mmap_free(hdr);
         return;
     }
 
-    size_t sz = hdr_size(hdr);
-    ThreadCache *tc = (tls_state == 1) ? tls_tcache : NULL;
+    size_t sz = (size_t)(tag & SIZE_MASK);
+    uint32_t aid = (uint32_t)((tag & ARENA_MASK) >> ARENA_SHIFT);
+    ThreadCache *raw_tc = tls_tcache;
+    ThreadCache *tc = __builtin_expect(tls_tcache_active(raw_tc), 1) ? raw_tc : NULL;
 
-    if (sz <= TCACHE_MAX_BLOCK_SIZE && tc != NULL) {
+    /* Fast path: local-arena small free stays lock-free inside calling thread's ThreadCache */
+    if (__builtin_expect(tc != NULL && aid == tc->home_arena_id && sz <= TCACHE_MAX_BLOCK_SIZE, 1)) {
         tc->free_calls++;
-        unsigned bin = size_to_free_bin(sz);
+        unsigned bin = __builtin_expect(sz < 256ULL, 1)
+                       ? (unsigned)((sz - MIN_BLOCK_SIZE) >> 4)
+                       : size_to_free_bin(sz);
         ThreadBin *tb = &tc->bins[bin];
 
         TCacheNode *node = (TCacheNode *)ptr;
@@ -748,7 +815,7 @@ void my_free(void *ptr) {
         tb->count++;
         tc->cached_bytes += sz;
 
-        if (tb->count > tb->max_count) {
+        if (__builtin_expect(tb->count > tb->max_count, 0)) {
             tcache_flush_bin_to_central(tc, bin, tb->batch_count);
         }
         return;
@@ -759,11 +826,17 @@ void my_free(void *ptr) {
     } else {
         atomic_fetch_add_explicit(&g_uncached_free_calls, 1ULL, memory_order_relaxed);
     }
-    uint32_t aid = hdr_arena(hdr);
-    Arena *arena = &g_arenas[aid];
-    os_lock_acquire(&arena->lock);
-    arena_free_locked(arena, hdr);
-    os_lock_release(&arena->lock);
+
+    if (tc != NULL && aid == tc->home_arena_id) {
+        Arena *arena = &g_arenas[aid];
+        os_lock_acquire(&arena->lock);
+        arena_free_locked(arena, hdr);
+        os_lock_release(&arena->lock);
+        return;
+    }
+
+    /* Foreign-thread free: push onto owning arena's lock-free MPSC stack */
+    arena_remote_free_push(&g_arenas[aid], (TCacheNode *)ptr);
 }
 
 void *my_calloc(size_t nmemb, size_t size) {
@@ -939,8 +1012,15 @@ size_t my_malloc_usable_size(void *ptr) {
 /* ---------------- Maintenance, Telemetry & Verification ---------------- */
 
 void my_alloc_flush_tcache(void) {
-    if (tls_state == 1 && tls_tcache != NULL) {
-        tcache_flush_all_bins(tls_tcache);
+    ThreadCache *tc = tls_tcache;
+    if (tls_tcache_active(tc)) {
+        tcache_flush_all_bins(tc);
+    }
+    for (uint32_t i = 0; i < NUM_ARENAS; i++) {
+        Arena *arena = &g_arenas[i];
+        os_lock_acquire(&arena->lock);
+        arena_drain_remote_frees_locked(arena, true);
+        os_lock_release(&arena->lock);
     }
 }
 
@@ -973,6 +1053,7 @@ void my_alloc_get_stats(MyAllocStats *out_stats) {
     for (uint32_t i = 0; i < NUM_ARENAS; i++) {
         Arena *arena = &g_arenas[i];
         os_lock_acquire(&arena->lock);
+        arena_drain_remote_frees_locked(arena, true);
         out_stats->central_allocs += arena->central_allocs;
         out_stats->central_frees += arena->central_frees;
         out_stats->split_count += arena->split_count;
@@ -1042,6 +1123,7 @@ int my_alloc_verify_heap(void) {
     for (uint32_t i = 0; i < NUM_ARENAS; i++) {
         Arena *arena = &g_arenas[i];
         os_lock_acquire(&arena->lock);
+        arena_drain_remote_frees_locked(arena, true);
 
         size_t chunk_count = 0;
         uint64_t walked_free_blocks = 0;

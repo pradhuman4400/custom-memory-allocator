@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -12,6 +12,7 @@
   #include <windows.h>
 #else
   #include <time.h>
+  #include <sched.h>
 #endif
 
 #ifdef USE_MIMALLOC
@@ -20,6 +21,23 @@
 
 #include "myalloc.h"
 #include "allocator_internal.h"
+
+/* ---------------- Thread Affinity (Pinning to Physical Core) ---------------- */
+
+static int pin_current_thread(int core_id) {
+#ifdef _WIN32
+    DWORD_PTR mask = (DWORD_PTR)1ULL << (core_id & 63);
+    return (SetThreadAffinityMask(GetCurrentThread(), mask) != 0) ? 0 : -1;
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(core_id, &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+    (void)core_id;
+    return -1;
+#endif
+}
 
 /* ---------------- High-Resolution Wall & Cycle Timers ---------------- */
 
@@ -86,20 +104,39 @@ static uint32_t xorshift32(uint32_t *s) {
 /* ---------------- 1. Tail Latency Jitter (p50..p99.99..max) ---------------- */
 
 static void run_tail_latency_suite(const char *label, AllocFn fn_alloc, FreeFn fn_free,
-                                   double ns_per_cyc, int mixed_mode) {
+                                   double ns_per_cyc, int mixed_mode, int is_myalloc) {
     enum { SAMPLES = 400000, LIVE = 512 };
     uint64_t *lat_cyc = (uint64_t *)malloc((size_t)SAMPLES * sizeof(uint64_t));
     void *ring[LIVE];
     memset(ring, 0, sizeof(ring));
     uint32_t rng = 0x55AA1234U;
 
-    /* Warmup */
+    /* Pre-warm all small size classes & prime LIVE slots for steady-state mode */
     if (!mixed_mode) {
-        for (int i = 0; i < 2000; i++) {
-            void *p = fn_alloc(64U + (size_t)(i & 255));
-            ((volatile uint8_t *)p)[0] = 1;
-            fn_free(p);
+        for (int i = 0; i < 4096; i++) {
+            int slot = i & (LIVE - 1);
+            size_t sz = 32U + (size_t)((i * 16) & 511);
+            if (ring[slot]) {
+                fn_free(ring[slot]);
+            }
+            ring[slot] = fn_alloc(sz);
+            ((volatile uint8_t *)ring[slot])[0] = 1;
         }
+        /* Pre-fault every small bin cleanly */
+        void *prime[32];
+        for (size_t b = 0; b < 32; b++) {
+            size_t sz = 32U + b * 16U;
+            if (sz > 512U) sz = 512U;
+            prime[b] = fn_alloc(sz);
+        }
+        for (size_t b = 0; b < 32; b++) {
+            fn_free(prime[b]);
+        }
+    }
+
+    MyAllocStats st_before = {0}, st_after = {0};
+    if (is_myalloc) {
+        my_alloc_get_stats(&st_before);
     }
 
     for (int i = 0; i < SAMPLES; i++) {
@@ -123,6 +160,10 @@ static void run_tail_latency_suite(const char *label, AllocFn fn_alloc, FreeFn f
         lat_cyc[i] = (c1 > c0) ? (c1 - c0) : 0ULL;
     }
 
+    if (is_myalloc) {
+        my_alloc_get_stats(&st_after);
+    }
+
     for (int i = 0; i < LIVE; i++) {
         if (ring[i]) fn_free(ring[i]);
     }
@@ -138,6 +179,16 @@ static void run_tail_latency_suite(const char *label, AllocFn fn_alloc, FreeFn f
 
     printf("  %-14s | p50=%6.1f ns | p90=%6.1f ns | p99=%7.1f ns | p99.9=%8.1f ns | p99.99=%9.1f ns | max=%10.1f ns\n",
            label, p50, p90, p99, p999, p9999, maxns);
+
+    if (is_myalloc) {
+        printf("    [diag] d_chunks=%lld, d_mapped=%lld B, d_tcache_miss=%llu, d_central_alloc=%llu, d_central_free=%llu, d_mmap=%llu\n",
+               (long long)st_after.active_chunks - (long long)st_before.active_chunks,
+               (long long)st_after.os_mapped_bytes - (long long)st_before.os_mapped_bytes,
+               (unsigned long long)(st_after.tcache_misses - st_before.tcache_misses),
+               (unsigned long long)(st_after.central_allocs - st_before.central_allocs),
+               (unsigned long long)(st_after.central_frees - st_before.central_frees),
+               (unsigned long long)(st_after.direct_mmap_allocs - st_before.direct_mmap_allocs));
+    }
 
     free(lat_cyc);
 }
@@ -163,10 +214,12 @@ typedef struct SpscArg {
     AllocFn   fn_alloc;
     FreeFn    fn_free;
     int       count;
+    int       core_id;
 } SpscArg;
 
 static void *spsc_producer(void *arg) {
     SpscArg *a = (SpscArg *)arg;
+    pin_current_thread(a->core_id);
     SpscRing *r = a->ring;
     uint32_t rng = 0xDEADBEEFU;
 
@@ -189,6 +242,7 @@ static void *spsc_producer(void *arg) {
 
 static void *spsc_consumer(void *arg) {
     SpscArg *a = (SpscArg *)arg;
+    pin_current_thread(a->core_id);
     SpscRing *r = a->ring;
 
     for (int i = 0; i < a->count; i++) {
@@ -211,12 +265,13 @@ static void *spsc_consumer(void *arg) {
 
 static void run_spsc_cross_thread_test(const char *label, AllocFn fn_alloc, FreeFn fn_free, int count) {
     SpscRing *ring = (SpscRing *)calloc(1, sizeof(SpscRing));
-    SpscArg arg = { ring, fn_alloc, fn_free, count };
+    SpscArg prod_arg = { ring, fn_alloc, fn_free, count, 2 };
+    SpscArg cons_arg = { ring, fn_alloc, fn_free, count, 4 };
     pthread_t prod, cons;
 
     double t0 = now_sec();
-    pthread_create(&cons, NULL, spsc_consumer, &arg);
-    pthread_create(&prod, NULL, spsc_producer, &arg);
+    pthread_create(&cons, NULL, spsc_consumer, &cons_arg);
+    pthread_create(&prod, NULL, spsc_producer, &prod_arg);
     pthread_join(prod, NULL);
     pthread_join(cons, NULL);
     double dt = now_sec() - t0;
@@ -232,10 +287,12 @@ typedef struct TinyArg {
     AllocFn fn_alloc;
     FreeFn  fn_free;
     int     iters;
+    int     core_id;
 } TinyArg;
 
 static void *tiny_hammer_worker(void *arg) {
     TinyArg *a = (TinyArg *)arg;
+    pin_current_thread(a->core_id);
     for (int i = 0; i < a->iters; i++) {
         void *p = a->fn_alloc(24);
         ((volatile uint8_t *)p)[0] = (uint8_t)i;
@@ -249,7 +306,7 @@ static double run_tiny_hammer(AllocFn fn_alloc, FreeFn fn_free, int nthreads, in
     TinyArg args[16];
     double t0 = now_sec();
     for (int i = 0; i < nthreads; i++) {
-        args[i] = (TinyArg){ fn_alloc, fn_free, iters };
+        args[i] = (TinyArg){ fn_alloc, fn_free, iters, i };
         pthread_create(&th[i], NULL, tiny_hammer_worker, &args[i]);
     }
     for (int i = 0; i < nthreads; i++) {
@@ -259,7 +316,9 @@ static double run_tiny_hammer(AllocFn fn_alloc, FreeFn fn_free, int nthreads, in
 }
 
 int main(void) {
+    int pin_rc = pin_current_thread(2);
     printf("=== Quant / HFT Allocator Stress & Tail-Latency Suite ===\n");
+    printf("Core pinning (main -> core 2): %s\n", (pin_rc == 0) ? "ENABLED" : "UNAVAILABLE");
     printf("Cache-line alignment proof:\n");
     printf("  sizeof(Arena)=%zu, alignof(Arena)=%zu | sizeof(ThreadCache)=%zu, alignof(ThreadCache)=%zu\n",
            sizeof(Arena), alignof(Arena), sizeof(ThreadCache), alignof(ThreadCache));
@@ -267,21 +326,21 @@ int main(void) {
     double ns_per_cyc = calibrate_ns_per_cycle();
     printf("  TSC calibration: %.4f ns/cycle (~%.2f GHz)\n\n", ns_per_cyc, 1.0 / ns_per_cyc);
 
-    printf("[1] Tail Latency (Steady-State Hot Path: 400k alloc+free pairs, 32..512 B):\n");
-    run_tail_latency_suite("system malloc", malloc, free, ns_per_cyc, 0);
-    run_tail_latency_suite("my_malloc", my_malloc, my_free, ns_per_cyc, 0);
+    printf("[1] Tail Latency (Pre-Warmed Steady-State Hot Path: 400k pairs, 32..512 B, pinned core 2):\n");
+    run_tail_latency_suite("system malloc", malloc, free, ns_per_cyc, 0, 0);
+    run_tail_latency_suite("my_malloc", my_malloc, my_free, ns_per_cyc, 0, 1);
 #ifdef USE_MIMALLOC
-    run_tail_latency_suite("mimalloc", mi_malloc, mi_free, ns_per_cyc, 0);
+    run_tail_latency_suite("mimalloc", mi_malloc, mi_free, ns_per_cyc, 0, 0);
 #endif
 
-    printf("\n[2] Tail Latency (Cold-to-Warm Mixed Sizes: 400k pairs, 32 B..20 KB):\n");
-    run_tail_latency_suite("system malloc", malloc, free, ns_per_cyc, 1);
-    run_tail_latency_suite("my_malloc", my_malloc, my_free, ns_per_cyc, 1);
+    printf("\n[2] Tail Latency (Cold-to-Warm Mixed Sizes: 400k pairs, 32 B..20 KB, pinned core 2):\n");
+    run_tail_latency_suite("system malloc", malloc, free, ns_per_cyc, 1, 0);
+    run_tail_latency_suite("my_malloc", my_malloc, my_free, ns_per_cyc, 1, 1);
 #ifdef USE_MIMALLOC
-    run_tail_latency_suite("mimalloc", mi_malloc, mi_free, ns_per_cyc, 1);
+    run_tail_latency_suite("mimalloc", mi_malloc, mi_free, ns_per_cyc, 1, 0);
 #endif
 
-    printf("\n[3] Lock-Free SPSC Asymmetric Producer-Consumer (Thread A allocs -> Thread B frees, 1M items):\n");
+    printf("\n[3] Lock-Free SPSC Asymmetric Producer-Consumer (Core 2 allocs -> Core 4 frees, 1M items):\n");
     run_spsc_cross_thread_test("system malloc", malloc, free, 1000000);
     run_spsc_cross_thread_test("my_malloc", my_malloc, my_free, 1000000);
 #ifdef USE_MIMALLOC
@@ -297,7 +356,7 @@ int main(void) {
            (unsigned long long)st.peak_os_mapped_bytes,
            my_alloc_verify_heap() == 0 ? "YES" : "NO");
 
-    printf("\n[4] 8-Thread False-Sharing Tiny Hammer (8 threads x 1M ops of 24 B):\n");
+    printf("\n[4] 8-Thread False-Sharing Tiny Hammer (8 pinned threads x 1M ops of 24 B):\n");
     double dt_sys = run_tiny_hammer(malloc, free, 8, 1000000);
     double dt_my  = run_tiny_hammer(my_malloc, my_free, 8, 1000000);
     printf("  system malloc : %.4f s (%.2f M ops/s)\n", dt_sys, 8.0 / dt_sys);

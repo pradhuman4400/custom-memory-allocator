@@ -115,6 +115,7 @@ typedef struct SegList {
 
 typedef struct Arena {
     alignas(64) OsLock lock;
+    alignas(64) _Atomic(TCacheNode *) remote_free_head; /* Lock-free ABA-safe MPSC stack */
     alignas(64) uint32_t id;
     uint64_t     non_empty_bitmap; /* Bit i set iff bins[i].head != NULL */
     SegList      bins[NUM_BINS];
@@ -124,6 +125,7 @@ typedef struct Arena {
     /* Arena accounting */
     uint64_t central_allocs;
     uint64_t central_frees;
+    uint64_t remote_free_drains;
     uint64_t split_count;
     uint64_t coalesce_count;
     uint64_t allocated_bytes;
