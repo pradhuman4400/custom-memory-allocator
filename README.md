@@ -28,7 +28,7 @@ A thread-safe C11 dynamic memory allocator built directly on top of OS virtual m
   - Registers `pthread_atfork` prepare/parent/child lock handlers for multi-threaded `fork()` safety.
   - Allocation-free `stderr` diagnostics (`write()` / `WriteFile()`) enabled via `MYALLOC_STATS=1`.
 
-```
+```text
 User Call: malloc(size)
    │
    ├── size > 128 KiB ───────────────────────────────▶ Direct OS VM (mmap / VirtualAlloc)
