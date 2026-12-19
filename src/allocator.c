@@ -14,6 +14,8 @@ _Static_assert(sizeof(DirectMmapMeta) == 32, "DirectMmapMeta must be 32 bytes");
 _Static_assert(sizeof(ChunkHeader) == 56, "ChunkHeader must be 56 bytes");
 _Static_assert((FIRST_BLOCK_OFFSET % 16) == 8, "First block header must be 8 mod 16");
 _Static_assert(((CHUNK_SIZE - CHUNK_OVERHEAD) % 16) == 0, "Usable chunk size must be 16-byte aligned");
+_Static_assert((sizeof(Arena) % 64) == 0, "Arena must be cache-line padded (64B)");
+_Static_assert((sizeof(ThreadCache) % 64) == 0, "ThreadCache must be cache-line padded (64B)");
 
 /* ---------------- Segregated Size-Class Table ---------------- */
 
@@ -89,23 +91,23 @@ static inline unsigned size_to_alloc_bin(size_t needed_size) {
 
 /* ---------------- Global State ---------------- */
 
-static Arena g_arenas[NUM_ARENAS] = {
-    { OS_LOCK_INIT, 0, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 1, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 2, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 3, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 4, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 5, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 6, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { OS_LOCK_INIT, 7, 0, {{0}}, NULL, 0, 0, 0, 0, 0, 0, 0, 0 }
+static alignas(64) Arena g_arenas[NUM_ARENAS] = {
+    { .lock = OS_LOCK_INIT, .id = 0 },
+    { .lock = OS_LOCK_INIT, .id = 1 },
+    { .lock = OS_LOCK_INIT, .id = 2 },
+    { .lock = OS_LOCK_INIT, .id = 3 },
+    { .lock = OS_LOCK_INIT, .id = 4 },
+    { .lock = OS_LOCK_INIT, .id = 5 },
+    { .lock = OS_LOCK_INIT, .id = 6 },
+    { .lock = OS_LOCK_INIT, .id = 7 }
 };
 
 /* ThreadCache management */
-static OsLock       g_tcache_pool_lock = OS_LOCK_INIT;
+static alignas(64) OsLock       g_tcache_pool_lock = OS_LOCK_INIT;
 static ThreadCache *g_tcache_free_list = NULL;
 static ThreadCache *g_tcache_active_head = NULL;
 
-static _Atomic uint32_t g_next_tid = 0;
+static alignas(64) _Atomic uint32_t g_next_tid = 0;
 static _Atomic bool     g_runtime_init_done = false;
 static OsLock           g_runtime_init_lock = OS_LOCK_INIT;
 
@@ -116,7 +118,7 @@ static uint64_t g_exited_tcache_hits = 0;
 static uint64_t g_exited_tcache_misses = 0;
 static uint64_t g_exited_tcache_flushes = 0;
 
-static _Atomic uint64_t g_direct_mmap_allocs = 0;
+static alignas(64) _Atomic uint64_t g_direct_mmap_allocs = 0;
 static _Atomic uint64_t g_direct_mmap_frees = 0;
 static _Atomic uint64_t g_uncached_alloc_calls = 0;
 static _Atomic uint64_t g_uncached_free_calls = 0;
@@ -124,7 +126,7 @@ static _Atomic uint64_t g_direct_mmap_live_bytes = 0;
 static _Atomic uint64_t g_direct_mmap_mapped_bytes = 0;
 static _Atomic uint64_t g_active_direct_mmaps = 0;
 
-static _Atomic uint64_t g_os_mapped_bytes = 0;
+static alignas(64) _Atomic uint64_t g_os_mapped_bytes = 0;
 static _Atomic uint64_t g_peak_os_mapped_bytes = 0;
 
 /* Per-thread state: 0=uninit, 1=active, 2=initializing, 3=destroyed */

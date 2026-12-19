@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <stdalign.h>
 #include "os_platform.h"
 #include "myalloc.h"
 
@@ -113,8 +114,8 @@ typedef struct SegList {
 } SegList;
 
 typedef struct Arena {
-    OsLock       lock;
-    uint32_t     id;
+    alignas(64) OsLock lock;
+    alignas(64) uint32_t id;
     uint64_t     non_empty_bitmap; /* Bit i set iff bins[i].head != NULL */
     SegList      bins[NUM_BINS];
     ChunkHeader *chunks_head;
@@ -139,7 +140,7 @@ typedef struct ThreadBin {
 } ThreadBin;
 
 typedef struct ThreadCache {
-    struct ThreadCache *prev;
+    alignas(64) struct ThreadCache *prev;
     struct ThreadCache *next;
     uint32_t home_arena_id;
     uint32_t active;

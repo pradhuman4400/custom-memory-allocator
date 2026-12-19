@@ -57,7 +57,8 @@ User Call: malloc(size)
 │   ├── test_unit.c           # Alignment, 3-way coalescing, in-place realloc, chunk reclamation, fuzzing
 │   └── test_multithread.c    # 8-thread scaling, cross-thread producer/consumer frees, 40-thread churn
 ├── bench/
-│   └── bench_alloc.c         # Throughput, multi-thread scaling, fragmentation & realloc benchmarks
+│   ├── bench_alloc.c         # Throughput, multi-thread scaling, fragmentation & realloc benchmarks
+│   └── bench_quant.c         # Tail latency (p50..p99.99..max), lock-free SPSC, false-sharing & mimalloc hook
 ├── scripts/
 │   ├── test_linux_preload.sh # Builds libmyalloc.so, runs LD_PRELOAD tests (ls, grep, find, sort)
 │   └── build_windows.ps1     # Windows MSYS2 GCC build & test runner
@@ -87,10 +88,17 @@ MYALLOC_STATS=1 LD_PRELOAD=./build/libmyalloc.so ls -la
 MYALLOC_STATS=1 LD_PRELOAD=./build/libmyalloc.so grep -rn "my_malloc" src/
 ```
 
-Run the full Linux verification and `/usr/bin/time` RSS/speed comparison script:
+Run the full Linux verification suite and Quant/HFT tail-latency benchmarks:
 
 ```bash
+# Run the full Linux verification and /usr/bin/time RSS/speed comparison script
 make preload-test
+
+# Run Quant/HFT tail-latency & lock-free SPSC stress suite (add USE_MIMALLOC=1 to compare against mimalloc)
+make bench-quant
+make bench-quant USE_MIMALLOC=1
+# Or preload jemalloc/tcmalloc against the system baseline:
+LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./build/bench_quant
 ```
 
 ### Windows (MSYS2 / MinGW-w64 GCC)
@@ -122,8 +130,21 @@ Verified locally with GCC 14.2.0 (`-std=c11 -O2 -Wall -Wextra -Werror -pthread`)
 
 | Benchmark | System `malloc` | `my_malloc` | Result |
 | :--- | :--- | :--- | :--- |
-| Multi-thread scaling (8 threads, 400k ops/thread) | 123.21 M ops/s | **143.41 M ops/s** | **1.16x faster** |
-| Fragmentation torture (mixed sizes + 50% holes + refills) | 0.0072 s | **0.0033 s** | **2.18x faster** (`1.72%` internal frag) |
-| `realloc` exponential growth (500 arrays, 16 B -> 32 KB) | 0.0008 s | **0.0005 s** | **1.41x faster** |
+| Multi-thread scaling (8 threads, 400k ops/thread) | 128.47 M ops/s | **166.80 M ops/s** | **1.30x faster** |
+| Fragmentation torture (mixed sizes + 50% holes + refills) | 0.0072 s | **0.0030 s** | **2.40x faster** (`1.72%` internal frag) |
+| `realloc` exponential growth (500 arrays, 16 B -> 32 KB) | 0.0009 s | **0.0006 s** | **1.64x faster** |
+
+### Quant / HFT Stress & Tail-Latency Suite (`bench/bench_quant.c`, `alignas(64)` enabled)
+Cache-line layout verified via `_Static_assert`: `sizeof(Arena) = 1024` (`alignof = 64`), `sizeof(ThreadCache) = 576` (`alignof = 64`).
+
+| Workload | Allocator | `p50` | `p99` | `p99.9` | `p99.99` | `max` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Steady-state hot path (`32..512 B`) | `system malloc` | 46.0 ns | 150.9 ns | 412.8 ns | 4,185.8 ns | 14,732.7 ns |
+| | `my_malloc` | 53.6 ns | **140.9 ns** | 547.6 ns | **4,085.5 ns** | 157,923.3 ns |
+| Cold-to-warm mixed (`32 B..20 KB`) | `system malloc` | 48.3 ns | 1,017.2 ns | 7,046.6 ns | 21,795.4 ns | 137,076.1 ns |
+| | `my_malloc` | 52.8 ns | **153.2 ns** | **701.6 ns** | **4,980.9 ns** | **88,352.8 ns** |
+
+- **Lock-free SPSC producer-consumer (1M cross-thread frees)**: `my_malloc` **7.11 M items/s** (`0.1406 s`) vs `system malloc` `6.38 M items/s` (`0.1568 s`), `live_bytes=0`, `heap_valid=YES`.
+- **8-thread tiny hammer (24 B, 1M ops/thread)**: `system malloc` `151.41 M ops/s` vs `my_malloc` `128.87 M ops/s` (`0.85x`).
 
 > Run `make preload-test` on a Linux environment to generate head-to-head `LD_PRELOAD` and `/usr/bin/time -v` RSS benchmarks against `glibc malloc`.
