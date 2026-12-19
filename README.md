@@ -1,5 +1,7 @@
 # Custom Dynamic Memory Allocator (`myalloc`)
 
+> **TL;DR**: **1.67x** 8-thread mixed throughput (`180.59 M ops/s`) · **2.72x** fragmentation torture (`1.72%` internal frag) · **8.56x lower `p99.9`** mixed tail latency (`798.9 ns` vs `6,839.0 ns`) · **10/10** unit & multi-thread tests passing (`0` leaked bytes, `heap_valid=YES`).
+
 A thread-safe C11 dynamic memory allocator built directly on top of OS virtual memory syscalls (`mmap` / `sbrk` on Linux, `VirtualAlloc` on Windows for cross-platform testing), engineered as a drop-in `malloc`/`free` replacement via `LD_PRELOAD`.
 
 ---
@@ -118,6 +120,7 @@ make preload-test
 # Run Quant/HFT tail-latency & lock-free SPSC stress suite (add USE_MIMALLOC=1 to compare against mimalloc)
 make bench-quant
 make bench-quant USE_MIMALLOC=1
+
 # Or preload jemalloc/tcmalloc against the system baseline:
 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 ./build/bench_quant
 ```
@@ -178,3 +181,12 @@ Cache-line isolation verified via `_Static_assert`: `sizeof(Arena) = 1088` (`ali
 - **8-thread tiny hammer (`24 B`, 8 pinned threads × 1M ops)**: `my_malloc` **149.25 M ops/s** (`0.0536 s`) vs `system malloc` `107.06 M ops/s` (`0.0747 s`, **1.39x**).
 
 > Run `make preload-test` on a Linux host for `LD_PRELOAD` and `/usr/bin/time -v` RSS benchmarks against `glibc malloc`, or `make bench-quant USE_MIMALLOC=1` / `LD_PRELOAD=.../libjemalloc.so.2 ./build/bench_quant` to fill in the remaining columns.
+
+---
+
+## Known Limitations & Roadmap
+
+- **Linux `LD_PRELOAD` & allocator comparison columns**: `libmyalloc.so` (`src/interpose.c`) and `scripts/test_linux_preload.sh` are built for Linux, but this Windows development host does not have WSL/Docker, `mimalloc`, or `jemalloc` installed; populating those columns on Linux (`ls`, `grep`, `glibc`, `mimalloc`, `jemalloc`) is the next benchmark step.
+- **OS pre-faulting & hot-path page pinning**: Steady-state diagnostics show zero `VirtualAlloc` calls, while cold chunk expansion can trigger demand-zero faults. Adding opt-in `MAP_POPULATE` / `mlockall` pre-faulting and disabling chunk reclamation on pinned trading threads would further harden HFT tail latency.
+- **Huge-page support (`2 MiB`)**: Adding optional `MAP_HUGETLB` / `madvise(MADV_HUGEPAGE)` chunk backing on Linux will reduce dTLB misses for large working sets.
+- **Batched remote-free pushes**: Asymmetric free-only consumer threads currently execute one atomic CAS per foreign free onto `remote_free_head`; buffering a small per-thread batch per target arena before CAS-linking would cut cross-core coherency traffic further under heavy MPSC contention.
